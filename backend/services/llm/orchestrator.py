@@ -1,12 +1,16 @@
+# backend/services/llm/orchestrator.py
+
 from __future__ import annotations
 import json
 import logging
+import re
+from enum import Enum
 from typing import Any, Dict, Optional, Tuple, List
 
 from sqlalchemy.orm import Session
 
 from backend.config import settings
-from backend.services.llm.prompts import SYSTEM_PROMPT
+from backend.services.llm.prompts import SYSTEM_PROMPT_GENERAL, SYSTEM_PROMPT_TOOLS
 from backend.services.llm.responder import build_messages, call_llm
 from backend.services.llm.tools import dispatch_tool
 from backend.services.memory.store import load_memory, save_memory
@@ -28,16 +32,220 @@ from backend.services.safety.safety_engine import (
 
 logger = logging.getLogger(__name__)
 
-def _safe_json_load(s: str) -> Optional[dict]:
+
+class Intent(str, Enum):
+    GENERAL = "general"
+    STRATEGY = "strategy"
+    DATA = "data"
+
+
+# Broad triggers so "show my profit" never goes to GENERAL/STRATEGY accidentally
+DATA_TRIGGERS = [
+    "show", "dikhao", "batao", "kitna", "number", "amount", "total",
+    "profit", "loss", "p&l", "pnl", "revenue", "sales", "income",
+    "expense", "expenses", "opex", "operating", "balance sheet",
+    "assets", "liabilities", "trial balance", "tb", "ledger",
+    "gst", "tds", "tax", "reconcile", "reconciliation", "bank",
+    "statement", "cash flow", "cashflow", "report", "kpi", "ratio",
+    "unmapped", "mapping"
+]
+
+STRATEGY_KEYWORDS = [
+    "how", "kaise", "tips", "strategy", "improve", "increase", "reduce", "optimize",
+    "suggest", "advice", "guide", "best way", "recommend"
+]
+
+GENERAL_PATTERNS = [
+    r"^hi\b", r"^hello\b", r"^hey\b", r"^hii\b",
+    r"^kon ho\b", r"^who are you\b", r"^what are you\b",
+    r"\bthank(s| you)\b", r"\bok\b", r"\bacha\b"
+]
+
+LANG_PREF_PATTERNS = [
+    (r"\bhinglish\b", "hinglish"),
+    (r"\bhindi\b", "hindi"),
+    (r"\benglish\b", "english"),
+]
+
+
+def _clean_text(s: str) -> str:
+    return (s or "").strip()
+
+
+def _detect_intent(text: str) -> Intent:
+    t = _clean_text(text).lower()
+
+    for rx in GENERAL_PATTERNS:
+        if re.search(rx, t):
+            return Intent.GENERAL
+
+    if any(k in t for k in DATA_TRIGGERS):
+        return Intent.DATA
+
+    if any(k in t for k in STRATEGY_KEYWORDS):
+        return Intent.STRATEGY
+
+    return Intent.GENERAL
+
+
+def _detect_language_request(text: str) -> Optional[str]:
+    t = _clean_text(text).lower()
+    for rx, lang in LANG_PREF_PATTERNS:
+        if re.search(rx, t):
+            return lang
+    return None
+
+
+def _iter_json_objects(s: str) -> List[str]:
+    """Extract JSON objects even if model adds extra text."""
     if not s:
-        return None
+        return []
     txt = s.strip()
-    # Some models sometimes wrap JSON in ```...```
-    txt = txt.strip("`").strip()
+    txt = txt.replace("```json", "").replace("```", "").strip()
+
+    objs: List[str] = []
+    depth = 0
+    start = None
+    in_str = False
+    esc = False
+
+    for i, ch in enumerate(txt):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+
+        if ch == '"':
+            in_str = True
+            continue
+
+        if ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start is not None:
+                    objs.append(txt[start:i + 1])
+                    start = None
+
+    return objs
+
+
+def _extract_protocol_json(raw: str) -> Optional[Dict[str, Any]]:
+    candidates = _iter_json_objects(raw)
+    for cand in reversed(candidates):
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict) and obj.get("type") in ("tool_call", "final"):
+                return obj
+        except Exception:
+            continue
+    return None
+
+
+def _is_greeting_like(text: str) -> bool:
+    t = _clean_text(text).lower()
+    return len(t) <= 40 and any(re.search(rx, t) for rx in GENERAL_PATTERNS)
+
+
+def _money(x: Any) -> str:
     try:
-        return json.loads(txt)
+        # feel free to switch to ₹ or your preferred formatting
+        return f"₹{int(round(float(x))):,}"
     except Exception:
+        return str(x)
+
+
+def _answer_from_financials(user_message: str, report: Dict[str, Any], fy: str) -> Optional[str]:
+    """
+    Deterministic (NO LLM) answer from financials.generate output.
+    Expects report to be either:
+      - reports.get_latest => {"ok":True, "output": {...}}
+      - engine.run => {"ok":True, "data": {...}}
+    """
+    t = (user_message or "").lower()
+
+    payload = None
+    if report.get("ok"):
+        payload = report.get("output") or report.get("data")
+    if not isinstance(payload, dict):
         return None
+
+    pnl = payload.get("pnl") or {}
+    bs = payload.get("balance_sheet") or {}
+    unmapped = payload.get("unmapped_ledgers") or []
+
+    pnl_tot = pnl.get("totals") or {}
+    inc_cat = pnl.get("income_by_category") or {}
+    exp_cat = pnl.get("expense_by_category") or {}
+
+    bs_tot = bs.get("totals") or {}
+    assets = bs.get("assets_by_category") or {}
+    liab = bs.get("liabilities_by_category") or {}
+    eq = bs.get("equity_by_category") or {}
+    diff = bs.get("difference")
+
+    # PROFIT
+    if any(k in t for k in ["profit", "p&l", "pnl", "net profit", "profits"]):
+        return (
+            f"FY {fy} profit summary:\n"
+            f"- Total Income: {_money(pnl_tot.get('total_income'))}\n"
+            f"- Total Expenses: {_money(pnl_tot.get('total_expense'))}\n"
+            f"- Net Profit: {_money(pnl_tot.get('profit'))}"
+        )
+
+    # OPERATING EXPENSES / OPEX
+    if any(k in t for k in ["operating expenses", "opex", "operating expense"]):
+        opx = exp_cat.get("Operating Expenses")
+        if opx is None:
+            return (
+                f"I checked your FY {fy} P&L categories, but 'Operating Expenses' isn't present as a separate bucket.\n"
+                f"Available expense categories: {', '.join(exp_cat.keys()) or 'None'}"
+            )
+        return f"Your Operating Expenses (FY {fy}) are {_money(opx)}."
+
+    # REVENUE / INCOME
+    if any(k in t for k in ["revenue", "sales", "income"]):
+        return (
+            f"Your Total Income for FY {fy} is {_money(pnl_tot.get('total_income'))}.\n"
+            f"Breakdown: " + (", ".join([f"{k} {_money(v)}" for k, v in inc_cat.items()]) or "N/A")
+        )
+
+    # BALANCE SHEET
+    if any(k in t for k in ["balance sheet", "assets", "liabilities", "equity"]):
+        out = [
+            f"Balance Sheet snapshot (FY {fy}):",
+            f"- Total Assets: {_money(bs_tot.get('total_assets'))}",
+            f"- Total Liabilities: {_money(bs_tot.get('total_liabilities'))}",
+            f"- Total Equity: {_money(bs_tot.get('total_equity'))}",
+        ]
+        if diff is not None:
+            out.append(f"- Balance difference (should be near 0): {_money(diff)}")
+            out.append("Large difference typically indicates mapping/classification issues.")
+        if unmapped:
+            out.append("\nUnmapped ledgers (please map these):")
+            for u in unmapped[:10]:
+                out.append(f"- {u.get('ledger')} : {_money(u.get('net_dr'))}")
+        return "\n".join(out)
+
+    # UNMAPPED LEDGERS
+    if any(k in t for k in ["unmapped", "mapping", "not mapped"]):
+        if not unmapped:
+            return f"Good news — no unmapped ledgers found in FY {fy}."
+        out = [f"Unmapped ledgers found in FY {fy} (please map them):"]
+        for u in unmapped[:15]:
+            out.append(f"- {u.get('ledger')} : {_money(u.get('net_dr'))}")
+        return "\n".join(out)
+
+    # default: no deterministic match
+    return None
+
 
 def chat_with_tools(
     db: Session,
@@ -50,123 +258,193 @@ def chat_with_tools(
     language: Optional[str] = None,
     debug: bool = False,
 ) -> Tuple[str, Dict[str, Any]]:
-    # Basic checks
-    if not (user_message or "").strip():
-        return "Message empty hai. Kuch pucho 😊", {"error": "empty"}
 
-    # Rate limit (best effort)
+    user_message = _clean_text(user_message)
+    if not user_message:
+        return "Your message looks empty — ask me anything.", {"error": "empty"}
+
+    # Rate limit
     if is_user_rate_limited(user_ip, limit=20, period=60):
-        return "Thoda slow bhai 🙂 1 minute baad try karo.", {"error": "rate_limited"}
+        return "You’re sending messages too fast — please retry in a minute.", {"error": "rate_limited"}
 
-    # Safety pre-check
+    # Safety
     if fast_harm_check(user_message):
-        return CRISIS_RESPONSES.get("harm", "Let's switch topics."), {"error": "fast_harm"}
+        return CRISIS_RESPONSES.get("harm", "Let’s switch topics."), {"error": "fast_harm"}
 
     is_harmful, harm_cat = detect_harm_category(user_message)
     if is_harmful:
         if detect_suicide_emergency(user_message):
             return CRISIS_RESPONSES.get("suicide_emergency", CRISIS_RESPONSES["suicide"]), {"error": "suicide_emergency"}
-        return CRISIS_RESPONSES.get(harm_cat or "harm", CRISIS_RESPONSES.get("harm", "Let's switch topics.")), {"error": "harm"}
+        return CRISIS_RESPONSES.get(harm_cat or "harm", CRISIS_RESPONSES.get("harm", "Let’s switch topics.")), {"error": "harm"}
 
     if contains_jailbreak_or_ooc(user_message):
         return DEFLECTION_RESPONSE, {"error": "jailbreak"}
 
     if is_abusive(user_message):
-        return "Respectful language rakho bhai. Main help karunga, bas normal tone me baat kar le. 🙂", {"error": "abusive"}
+        return "Let’s keep it respectful — I’ll help you, just keep the tone normal.", {"error": "abusive"}
 
-    # Load memory (context-aware)
     mem = load_memory(user_id=user_id)
-
-    # Cache (only for short/simple greetings to avoid incorrect cached computations)
-    cache_key = make_cache_key(user_message, user_id, mem)
-    cached = get_cached_response(cache_key)
-    if cached and len(user_message) < 40:
-        return cached, {"cached": True}
-
     mood = detect_mood(user_message)
 
-    # Build system prompt with a tiny context header
-    context_header = f"\n\n[CONTEXT]\ncompany_id: {company_id}\nfy: {fy}\n"
+    # language pref (default english)
+    lang_req = _detect_language_request(user_message)
+    prefs = mem.setdefault("user_prefs", {})
     if language:
-        context_header += f"preferred_language: {language}\n"
-    sys_prompt = SYSTEM_PROMPT + context_header
+        prefs["language"] = language.lower().strip()
+    if lang_req:
+        prefs["language"] = lang_req
+    preferred_language = (prefs.get("language") or "english").lower()
 
-    # Recent conversation
+    intent = _detect_intent(user_message)
+
+    # cache only greetings
+    cache_key = make_cache_key(user_message, user_id, mem)
+    if intent == Intent.GENERAL and _is_greeting_like(user_message):
+        cached = get_cached_response(cache_key)
+        if cached:
+            return cached, {"cached": True} if debug else {}
+
+    context_header = f"\n\n[WORKSPACE]\ncompany_id: {company_id}\nfy: {fy}\npreferred_language: {preferred_language}\n"
+
     recent_conv = mem.get("conversations", [])[-10:]
-
-    # We'll keep a working conversation that includes tool results (not saved fully)
-    working_conv = list(recent_conv)
-
-    # First user message includes context reminder
-    user_msg_with_ctx = (
-        f"User question: {user_message}\n\n"
-        f"Reminder: If you need exact numbers, use tools. Use company_id={company_id} and fy={fy} in tool args."
-    )
+    working_conv: List[Dict[str, Any]] = list(recent_conv)
 
     tool_trace: List[Dict[str, Any]] = []
+    last_raw: Optional[str] = None
 
-    max_steps = int(settings.LLM_MAX_TOOL_STEPS or 6)
-    final_answer = None
-    last_raw = None
+    # ----------------------------
+    # PATH 1: Normal chat + strategy (no tools)
+    # ----------------------------
+    if intent in (Intent.GENERAL, Intent.STRATEGY):
+        sys_prompt = SYSTEM_PROMPT_GENERAL + context_header
+        msgs = build_messages(sys_prompt, working_conv, user_message, image_path=image_path)
+
+        try:
+            raw = call_llm(msgs)
+        except Exception as e:
+            reply = "I’m having trouble reaching the LLM service right now. Please retry in a moment."
+            return reply, {"error": str(e)} if debug else {}
+
+        parsed = _extract_protocol_json(raw)
+        final_answer = (parsed.get("answer") if parsed and parsed.get("type") == "final" else raw) or ""
+        final_answer = final_answer.strip()
+
+        try:
+            if detect_dependency(final_answer):
+                final_answer = CRISIS_RESPONSES.get("dependency", final_answer)
+        except Exception:
+            pass
+
+        reply = polish_reply(final_answer, mood=mood)
+
+        if _is_greeting_like(user_message):
+            set_cached_response(cache_key, reply, ttl=600)
+
+        mem["conversations"].append({"role": "user", "msg": user_message[:800]})
+        mem["conversations"].append({"role": "assistant", "msg": reply[:800]})
+        if len(mem["conversations"]) > 120:
+            mem["conversations"] = mem["conversations"][-120:]
+        save_memory(mem, user_id=user_id)
+
+        dbg = {"intent": intent, "preferred_language": preferred_language} if debug else {}
+        return reply, dbg
+
+    # ----------------------------
+    # PATH 2: Data queries (DETERMINISTIC FIRST)
+    # ----------------------------
+    if not company_id or not fy:
+        reply = "To fetch exact numbers, please set Workspace (Company + FY) and upload at least a Trial Balance CSV."
+        return reply, {"intent": intent, "error": "missing_workspace"} if debug else {}
+
+    sys_prompt = SYSTEM_PROMPT_TOOLS + context_header
+
+    # 1) PREFETCH report WITHOUT asking LLM to plan tools
+    prefetch = dispatch_tool(db, "reports.get_latest", {
+        "engine_name": "financials.generate",
+        "company_id": company_id,
+        "fy": fy
+    })
+    if not prefetch.get("ok"):
+        prefetch = dispatch_tool(db, "engine.run", {
+            "engine_name": "financials.generate",
+            "company_id": company_id,
+            "fy": fy,
+            "params": {}
+        })
+
+    tool_trace.append({
+        "step": 0,
+        "tool": "financials.generate(prefetch)",
+        "args": {"company_id": company_id, "fy": fy},
+        "ok": bool(prefetch.get("ok")),
+    })
+
+    # Add tool output into convo (NOTE: your build_messages must NOT send role="tool" to Groq;
+    # it should wrap as assistant text like [TOOL_RESULT ...])
+    working_conv.append({
+        "role": "tool",
+        "name": "financials.generate",
+        "msg": json.dumps(prefetch, ensure_ascii=False, default=str)
+    })
+
+    # 2) Deterministic answer fallback (even if LLM dies)
+    deterministic = _answer_from_financials(user_message, prefetch, fy)
+
+    # 3) Use LLM ONLY to phrase nicely (optional). Force final JSON only.
+    max_steps = 2  # keep it tight: we already have data
+    user_msg = (
+        f"User question: {user_message}\n"
+        f"Workspace: company_id={company_id}, fy={fy}\n"
+        f"Use the TOOL_RESULT above as ground truth.\n"
+        f"Output ONLY JSON final per protocol."
+    )
+
+    final_answer: Optional[str] = None
 
     for step in range(max_steps):
         msgs = build_messages(
             system_prompt=sys_prompt,
             conversation=working_conv,
-            user_message=user_msg_with_ctx if step == 0 else "Continue.",
+            user_message=user_msg if step == 0 else "Use TOOL_RESULT and respond. Output ONLY JSON final.",
             image_path=image_path if step == 0 else None,
         )
+
         try:
-            raw = call_llm(msgs)
+            raw = call_llm(msgs)  # keep your existing call; if you added temp override, set temp=0 here
         except Exception as e:
-            # Do not 500 the whole API just because LLM is temporarily down.
             last_raw = f"LLM_ERROR: {e}"
-            final_answer = (
-                "Ok sir, abhi LLM service (Groq) se response nahi aa raha. "
-                "Engines/Reports toh working hain — aap Workspace → Engines se run karke Reports dekh sakte ho. "
-                "Agar chat chahiye toh GROQ_API_KEY + internet connectivity check kar lo."
-            )
+            final_answer = deterministic or "I generated your report, but couldn’t format the reply right now. Please retry."
             break
+
         last_raw = raw
-        parsed = _safe_json_load(raw)
+        parsed = _extract_protocol_json(raw)
 
-        # If model didn't follow JSON, treat it as final answer
-        if not parsed or "type" not in parsed:
-            final_answer = raw
-            break
-
-        if parsed.get("type") == "tool_call":
-            tool = parsed.get("tool")
-            args = parsed.get("args") or {}
-
-            # Auto inject company_id/fy if missing and tool expects it
-            if tool in ("engine.run", "reports.get_latest", "db.stats", "db.sample"):
-                args.setdefault("company_id", company_id)
-                args.setdefault("fy", fy)
-
-            result = dispatch_tool(db, tool, args)
-
-            tool_trace.append({"step": step + 1, "tool": tool, "args": args, "result_ok": result.get("ok", False)})
-
-            # Append tool result to working conversation for next turn
-            tool_result_msg = json.dumps({"tool": tool, "result": result}, ensure_ascii=False, default=str)
-            working_conv.append({"role": "assistant", "msg": f"[TOOL_RESULT]{tool_result_msg}"})
-
-            # If tool had an error, let the model decide what to do next
+        if not parsed:
+            # If model didn't follow protocol, retry once then fallback
+            if step == max_steps - 1:
+                final_answer = deterministic or raw.strip()
+                break
+            working_conv.append({"role": "assistant", "msg": "[FORMAT_ERROR] Return ONLY valid JSON final per protocol."})
             continue
 
         if parsed.get("type") == "final":
-            final_answer = parsed.get("answer") or ""
+            final_answer = (parsed.get("answer") or "").strip()
             break
 
-        # Unknown type -> stop
-        final_answer = raw
-        break
+        # Ignore any tool_call attempts (we already prefetched deterministically)
+        if parsed.get("type") == "tool_call":
+            working_conv.append({"role": "assistant", "msg": "[IGNORED] Use TOOL_RESULT and return final JSON only."})
+            continue
 
-    if final_answer is None:
-        final_answer = "Ok sir, mujhe thoda data aur chahiye ya engines run karne honge. Aap apna trial balance aur bank statement upload kar do. 🙂"
+        if step == max_steps - 1:
+            final_answer = deterministic or "I hit an unexpected response format. Please retry."
+            break
 
-    # Post-generation dependency check
+    if not final_answer:
+        final_answer = deterministic or (
+            "I generated your financials report, but couldn’t format the response cleanly. Please retry."
+        )
+
     try:
         if detect_dependency(final_answer):
             final_answer = CRISIS_RESPONSES.get("dependency", final_answer)
@@ -175,16 +453,11 @@ def chat_with_tools(
 
     reply = polish_reply(final_answer, mood=mood)
 
-    # Cache greetings
-    if len(user_message) < 40:
-        set_cached_response(cache_key, reply, ttl=600)
-
-    # Save memory (only user msg + final reply, not full tool traces)
     mem["conversations"].append({"role": "user", "msg": user_message[:800]})
     mem["conversations"].append({"role": "assistant", "msg": reply[:800]})
     if len(mem["conversations"]) > 120:
         mem["conversations"] = mem["conversations"][-120:]
     save_memory(mem, user_id=user_id)
 
-    dbg = {"tool_trace": tool_trace, "last_raw": last_raw} if debug else {}
+    dbg = {"intent": intent, "preferred_language": preferred_language, "tool_trace": tool_trace, "last_raw": last_raw} if debug else {}
     return reply, dbg
