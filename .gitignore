@@ -1,5 +1,3 @@
-
-```gitignore
 # =========================
 # OS / Editor
 # =========================
@@ -9,7 +7,9 @@ Thumbs.db
 .idea/
 *.swp
 
+# =========================
 # Python
+# =========================
 __pycache__/
 *.py[cod]
 *.pyo
@@ -25,27 +25,32 @@ ruff_cache/
 coverage.xml
 htmlcov/
 
+# =========================
 # Virtual environments
+# =========================
 .venv/
 venv/
 ENV/
 env/
 
+# =========================
 # dotenv / secrets
+# =========================
 .env
 .env.*
 *.key
 *.pem
 
+# =========================
 # Logs
+# =========================
 *.log
 logs/
 *.out
 
 # =========================
-# Backend artifacts
+# Backend DB artifacts (LOCAL ONLY)
 # =========================
-# SQLite DBs (keep local)
 *.db
 *.sqlite
 *.sqlite3
@@ -53,11 +58,20 @@ backend/data/*.db
 backend/data/*.sqlite*
 backend/data/*.sqlite3
 
-# Local memory/cache folders (if used)
-backend/**/memory/
-backend/**/cache/
+# =========================
+# Runtime memory/cache DATA only
+# (IMPORTANT: do NOT ignore memory source code)
+# =========================
+backend/**/memory/*.json
+backend/**/memory/*.db
+backend/**/memory/*.sqlite*
+backend/**/cache/*.json
+backend/**/cache/*.db
+backend/**/cache/*.sqlite*
 
-# Uploads (if you add file storage later)
+# =========================
+# Uploads (if using local storage)
+# =========================
 uploads/
 backend/uploads/
 
@@ -70,11 +84,13 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-# React build
+# React build output
+frontend/build/
+frontend/dist/
 build/
 dist/
 
-# Local env
+# Frontend env
 frontend/.env
 frontend/.env.*
 
