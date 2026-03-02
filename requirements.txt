@@ -10,3 +10,4 @@ redis>=5.0
 tenacity>=8.2
 ratelimit>=2.2.1
 Pillow>=10.0
+gunicorn
