@@ -22,9 +22,11 @@ def register_all() -> None:
     from .financials_engine import FinancialsEngine
     from .rules_engine import RulesEngine
     from .analytics_engine import AnalyticsEngine
+    from .ca_beast_engine import CABeastEngine  # ✅ NEW
 
     register(NormalizationEngine())
     register(ReconEngine())
     register(FinancialsEngine())
     register(RulesEngine())
     register(AnalyticsEngine())
+    register(CABeastEngine())  
