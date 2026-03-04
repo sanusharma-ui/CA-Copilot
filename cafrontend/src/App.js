@@ -972,7 +972,7 @@ function App() {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={onKeyDown}
-            placeholder="Ask: 'Profit kitna hai?', 'Bank mismatch dikhao', 'Top red flags kya hain?'"
+            placeholder="Ask: profit? Bank mismatch? Red flags?"
             disabled={loading}
             className="input-field input-thin"
             rows={1}
