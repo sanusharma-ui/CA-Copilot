@@ -4,15 +4,40 @@ import "./Chat.css";
 
 /**
  * CA Copilot Frontend (single-file App)
- * - Connects to CA-AI backend (FastAPI) you generated
+ * - Connects to CA-AI backend (FastAPI)
  * - Upload TB / Bank statement / Book transactions
- * - Run 5 deterministic engines
+ * - Run deterministic engines
  * - View latest reports
  * - Edit ledger mappings
- * - Chat with Groq LLM orchestrator (LLM calls tools internally)
+ * - Chat with LLM orchestrator (LLM calls tools internally)
+ *
+ * Responsive + production hardening:
+ * - Mobile-safe height via CSS (100dvh in Chat.css)
+ * - Reduced-motion support (skip typing animations)
+ * - Modal + mobile drawer scroll-lock + ESC close
+ * - Tool trace becomes a bottom drawer on smaller screens
+ * - Frontend readiness flags reset when company/FY changes
  */
 
 function App() {
+  // ---------------------------
+  // Refs (declare early; used by callbacks)
+  // ---------------------------
+  const messagesEndRef = useRef(null);
+  const textareaRef = useRef(null);
+
+  // Typing effect (client-side)
+  const typingBufferRef = useRef("");
+  const typingTimeoutRef = useRef(null);
+  const cursorIntervalRef = useRef(null);
+
+  // Debug (show tool calls)
+  const lastToolTraceRef = useRef([]);
+  const lastRawRef = useRef("");
+
+  // Reduced motion (OS / browser preference)
+  const prefersReducedMotionRef = useRef(false);
+
   // ---------------------------
   // Session
   // ---------------------------
@@ -94,31 +119,44 @@ function App() {
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
 
-  // Typing effect (client-side)
+  // Typing UI state
   const [typingResponse, setTypingResponse] = useState("");
   const [showCursor, setShowCursor] = useState(false);
-  const typingBufferRef = useRef("");
-  const typingTimeoutRef = useRef(null);
-  const cursorIntervalRef = useRef(null);
 
   // UI
   const [isDarkMode, setIsDarkMode] = useState(false);
   const [welcomeTyping, setWelcomeTyping] = useState("");
 
-  const messagesEndRef = useRef(null);
-  const textareaRef = useRef(null);
-
-  // Debug (show tool calls)
+  // Debug drawer
   const [showToolTrace, setShowToolTrace] = useState(false);
-  const lastToolTraceRef = useRef([]);
-  const lastRawRef = useRef("");
 
-  // ---------------------------
-  // NEW UI: Demo blurb + server waking
-  // ---------------------------
+  // Demo + server waking
   const [showDemoBlurb, setShowDemoBlurb] = useState(true);
   const [serverWaking, setServerWaking] = useState(false);
   const [serverReady, setServerReady] = useState(false);
+
+  // ---------------------------
+  // Reduced motion detection
+  // ---------------------------
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const update = () => {
+      prefersReducedMotionRef.current = !!mq.matches;
+    };
+
+    update();
+
+    if (mq.addEventListener) mq.addEventListener("change", update);
+    // Safari < 14
+    else mq.addListener(update);
+
+    return () => {
+      if (mq.removeEventListener) mq.removeEventListener("change", update);
+      else mq.removeListener(update);
+    };
+  }, []);
 
   // ---------------------------
   // Helpers
@@ -151,7 +189,10 @@ function App() {
     return data;
   };
 
-  const scrollToBottom = () => messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  const scrollToBottom = useCallback(() => {
+    const behavior = prefersReducedMotionRef.current ? "auto" : "smooth";
+    messagesEndRef.current?.scrollIntoView({ behavior, block: "end" });
+  }, []);
 
   const escapeHtml = (str) => {
     if (typeof str !== "string") return "";
@@ -244,9 +285,16 @@ function App() {
     clearTyping();
     setLoading(true);
 
+    // Accessibility: if reduced motion is preferred, skip the "typing" animation entirely
+    if (prefersReducedMotionRef.current) {
+      setMessages((prev) => [...prev, { role: "assistant", content: finalText, meta }]);
+      setLoading(false);
+      setTypingResponse("");
+      return;
+    }
+
     setTypingResponse("");
     typingBufferRef.current = finalText || "";
-
     startTyping();
 
     await new Promise((resolve) => {
@@ -266,13 +314,13 @@ function App() {
   // ---------------------------
   // Effects
   // ---------------------------
-  useEffect(() => scrollToBottom(), [messages, typingResponse, welcomeTyping]);
+  useEffect(() => scrollToBottom(), [messages, typingResponse, welcomeTyping, scrollToBottom]);
 
   useEffect(() => {
     const textarea = textareaRef.current;
     if (textarea) {
       textarea.style.height = "auto";
-      textarea.style.height = Math.min(textarea.scrollHeight, 120) + "px"; // thinner cap
+      textarea.style.height = Math.min(textarea.scrollHeight, 140) + "px";
     }
   }, [input]);
 
@@ -292,6 +340,17 @@ function App() {
         "✅ KPIs & insights\n\n" +
         "Start here: click **Workspace** (top right) → select company + FY → upload files.\n\n" +
         "Fir bas pucho: “FY 2024-25 ka profit kitna hai?”";
+
+      // Reduced motion: render instantly
+      const prefersReduced = typeof window !== "undefined" && window.matchMedia
+        ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        : false;
+
+      if (prefersReduced) {
+        setWelcomeTyping(welcomeMessage);
+        return;
+      }
+
       let index = 0;
       const timer = setInterval(() => {
         if (index < welcomeMessage.length) {
@@ -300,7 +359,8 @@ function App() {
         } else {
           clearInterval(timer);
         }
-      }, 18);
+      }, 16);
+
       return () => clearInterval(timer);
     }
   }, [messages.length, welcomeTyping]);
@@ -339,7 +399,6 @@ function App() {
         }
         await new Promise((r) => setTimeout(r, delays[i]));
       }
-      // If still not ready, keep banner but don't loop forever
       if (!cancelled) setServerWaking(true);
     };
 
@@ -370,19 +429,61 @@ function App() {
     localStorage.setItem("caSelectedFY", fy || "");
   }, [selectedCompanyId, selectedCompanyName, fy]);
 
+  // Reset frontend-only readiness flags when context changes
+  useEffect(() => {
+    setTbReady(false);
+    setBankReady(false);
+    setBooksReady(false);
+    setEngineStatus({});
+    setReportData(null);
+    setReportError("");
+    setUploadMsg("");
+    setMappingMsg("");
+  }, [selectedCompanyId, fy]);
+
+  // Lock background scroll when workspace modal or (mobile) tool drawer is open
+  useEffect(() => {
+    const isMobileDrawer = (() => {
+      if (typeof window === "undefined" || !window.matchMedia) return false;
+      return window.matchMedia("(max-width: 1060px)").matches;
+    })();
+
+    const shouldLock = workspaceOpen || (showToolTrace && isMobileDrawer);
+    if (!shouldLock) return;
+
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [workspaceOpen, showToolTrace]);
+
+  // ESC closes modal/drawer
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key !== "Escape") return;
+      if (workspaceOpen) setWorkspaceOpen(false);
+      else if (showToolTrace) setShowToolTrace(false);
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [workspaceOpen, showToolTrace]);
+
   // ---------------------------
   // Workspace / Modal actions
   // ---------------------------
-  const openWorkspace = () => {
+  const openWorkspace = useCallback(() => {
     setWorkspaceOpen(true);
     setUploadMsg("");
     setMappingMsg("");
-  };
+  }, []);
 
-  const closeWorkspace = () => {
+  const closeWorkspace = useCallback(() => {
     setWorkspaceOpen(false);
     setReportError("");
-  };
+  }, []);
 
   const refreshCompanies = async () => {
     setCompaniesLoading(true);
@@ -632,9 +733,7 @@ function App() {
     const text = (input || "").trim();
     if (!text) return;
 
-    // hide demo blurb as soon as chat starts
     setShowDemoBlurb(false);
-
     clearTyping();
 
     setMessages((prev) => [...prev, { role: "user", content: text }]);
@@ -704,28 +803,34 @@ function App() {
           </div>
 
           <div className="header-actions">
-            <button onClick={openWorkspace} className="btn btn-primary" title="Workspace (Company, FY, Uploads)">
+            <button type="button" onClick={openWorkspace} className="btn btn-primary" title="Workspace (Company, FY, Uploads)">
               Workspace
             </button>
-            <button onClick={() => setShowToolTrace((p) => !p)} className="btn btn-ghost" title="Toggle tool trace">
+            <button type="button" onClick={() => setShowToolTrace((p) => !p)} className="btn btn-ghost" title="Toggle tool trace">
               Tools
             </button>
-            <button onClick={toggleDarkMode} className="btn btn-ghost" title={isDarkMode ? "Light mode" : "Dark mode"}>
+            <button
+              type="button"
+              onClick={toggleDarkMode}
+              className="btn btn-ghost"
+              title={isDarkMode ? "Light mode" : "Dark mode"}
+              aria-label={isDarkMode ? "Switch to light mode" : "Switch to dark mode"}
+            >
               {isDarkMode ? "☀️" : "🌙"}
             </button>
           </div>
         </div>
       </header>
 
-      {/* Server waking banner (Render free tier cold start) */}
+      {/* Server waking banner */}
       {serverWaking && !serverReady && (
         <div className="banner banner-wake">
-          {/* <strong>⏳ Server waking up</strong> — First request may take a moment on free hosting. */}
-          <strong>⏳ Server down</strong> — We are experiencing issues with our hosting provider. We are working to resolve this ASAP. Thank you for your patience.
+          <strong>⏳ Server down</strong> — We are experiencing issues with our hosting provider. We are working to resolve
+          this ASAP. Thank you for your patience.
         </div>
       )}
 
-      {/* Demo blurb (ONLY before chat starts; disappears on first message) */}
+      {/* Demo blurb */}
       {showDemoBlurb && (
         <div className="blurb">
           <div className="blurb-title">Demo Workspace: Sharma Traders</div>
@@ -767,9 +872,7 @@ function App() {
                         {msg.meta.tool_trace.map((t, idx) => (
                           <div className="tool-trace-item" key={`${idx}-${t.tool}`}>
                             <div className="tool-trace-line">
-                              <span className={`tool-badge ${t.result_ok ? "ok" : "bad"}`}>
-                                {t.result_ok ? "OK" : "ERR"}
-                              </span>
+                              <span className={`tool-badge ${t.result_ok ? "ok" : "bad"}`}>{t.result_ok ? "OK" : "ERR"}</span>
                               <b>{t.tool}</b>
                             </div>
                             <div className="tool-trace-args">
@@ -791,7 +894,7 @@ function App() {
                 <div className="avatar assistant">CA</div>
                 <div className="message-content typing-message">
                   {loading && !typingResponse && (
-                    <div className="typing-indicator">
+                    <div className="typing-indicator" aria-label="Assistant typing">
                       <span className="dot" />
                       <span className="dot" />
                       <span className="dot" />
@@ -812,14 +915,23 @@ function App() {
           <div ref={messagesEndRef} />
         </div>
 
+        {/* Backdrop only for mobile drawer (CSS controls visibility) */}
         {showToolTrace && (
-          <aside className="sidepanel">
+          <div
+            className="drawer-backdrop"
+            onPointerDown={() => setShowToolTrace(false)}
+            aria-hidden="true"
+          />
+        )}
+
+        {showToolTrace && (
+          <aside className="sidepanel" aria-label="Tool Trace">
             <div className="sidepanel-header">
               <div>
                 <div className="sidepanel-title">Tool Trace</div>
                 <div className="sidepanel-subtitle">LLM ke engine/db calls (debug)</div>
               </div>
-              <button className="btn btn-ghost" onClick={() => setShowToolTrace(false)} aria-label="Close">
+              <button type="button" className="btn btn-ghost" onClick={() => setShowToolTrace(false)} aria-label="Close">
                 ✕
               </button>
             </div>
@@ -829,9 +941,7 @@ function App() {
                 lastToolTraceRef.current.map((t, idx) => (
                   <div className="trace-card" key={`${idx}-${t.tool}`}>
                     <div className="trace-top">
-                      <span className={`tool-badge ${t.result_ok ? "ok" : "bad"}`}>
-                        {t.result_ok ? "OK" : "ERR"}
-                      </span>
+                      <span className={`tool-badge ${t.result_ok ? "ok" : "bad"}`}>{t.result_ok ? "OK" : "ERR"}</span>
                       <div className="trace-tool">{t.tool}</div>
                     </div>
                     <div className="trace-args">
@@ -868,29 +978,27 @@ function App() {
             rows={1}
           />
 
-          <button onClick={sendMessage} disabled={loading || !input.trim()} className="send-btn" title="Send">
+          <button type="button" onClick={sendMessage} disabled={loading || !input.trim()} className="send-btn" title="Send" aria-label="Send message">
             <span className="send-icon">→</span>
           </button>
         </div>
 
         <div className="disclaimer">
-          <span className="disclaimer-strong">Note:</span> This is an accounting assistant. Outputs are drafts and should
-          be reviewed by a qualified professional before filing or signing.
+          {/* <span className="disclaimer-strong">Note:</span> This is an accounting assistant. Outputs are drafts and should be
+          reviewed by a qualified professional before filing or signing. */}
         </div>
       </div>
 
-      {/* FOOTER REMOVED as requested */}
-
       {/* Workspace Modal */}
       {workspaceOpen && (
-        <div className="modal-overlay" onMouseDown={closeWorkspace}>
-          <div className="modal modal-wide" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="modal-overlay" onPointerDown={closeWorkspace} role="presentation">
+          <div className="modal modal-wide" onPointerDown={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Workspace">
             <div className="modal-header">
               <div>
                 <div className="modal-title">Workspace</div>
                 <div className="modal-subtitle">Company • FY • Uploads • Engines • Reports • Mappings</div>
               </div>
-              <button className="btn btn-ghost" onClick={closeWorkspace} aria-label="Close">
+              <button type="button" className="btn btn-ghost" onClick={closeWorkspace} aria-label="Close">
                 ✕
               </button>
             </div>
@@ -903,16 +1011,18 @@ function App() {
                 ["reports", "Reports"],
                 ["mappings", "Mappings"],
               ].map(([key, label]) => (
-                <button key={key} className={`tab ${activeTab === key ? "active" : ""}`} onClick={() => setActiveTab(key)}>
+                <button
+                  type="button"
+                  key={key}
+                  className={`tab ${activeTab === key ? "active" : ""}`}
+                  onClick={() => setActiveTab(key)}
+                >
                   {label}
                 </button>
               ))}
             </div>
 
             <div className="modal-body">
-              {/* --- everything inside modal unchanged from your original --- */}
-              {/* (I did not touch your modal content; only responsiveness is handled in CSS) */}
-              {/* Your existing modal tabs JSX continues below exactly as you sent */}
               {/* Workspace tab */}
               {activeTab === "workspace" && (
                 <div className="stack">
@@ -938,7 +1048,7 @@ function App() {
                         ))}
                       </select>
                       <div className="row gap">
-                        <button className="btn btn-ghost" onClick={refreshCompanies} disabled={companiesLoading}>
+                        <button type="button" className="btn btn-ghost" onClick={refreshCompanies} disabled={companiesLoading}>
                           {companiesLoading ? "Refreshing…" : "Refresh"}
                         </button>
                       </div>
@@ -947,7 +1057,7 @@ function App() {
                     <div className="form-field">
                       <label>Create new company</label>
                       <input value={newCompanyName} onChange={(e) => setNewCompanyName(e.target.value)} placeholder="e.g., Sharma Traders" />
-                      <button className="btn btn-primary" onClick={createCompany} disabled={!newCompanyName.trim()}>
+                      <button type="button" className="btn btn-primary" onClick={createCompany} disabled={!newCompanyName.trim()}>
                         Create
                       </button>
                     </div>
@@ -978,13 +1088,13 @@ function App() {
 
                   <div className="section-title">Quick actions</div>
                   <div className="row gap wrap">
-                    <button className="btn btn-primary" onClick={() => setActiveTab("upload")}>
+                    <button type="button" className="btn btn-primary" onClick={() => setActiveTab("upload")}>
                       Upload data
                     </button>
-                    <button className="btn btn-ghost" onClick={() => setActiveTab("engines")}>
+                    <button type="button" className="btn btn-ghost" onClick={() => setActiveTab("engines")}>
                       Run engines
                     </button>
-                    <button className="btn btn-ghost" onClick={() => setActiveTab("reports")}>
+                    <button type="button" className="btn btn-ghost" onClick={() => setActiveTab("reports")}>
                       View reports
                     </button>
                   </div>
@@ -1004,7 +1114,7 @@ function App() {
                       <div className="upload-title">Trial Balance (CSV)</div>
                       <div className="upload-sub">/ingest/trial-balance</div>
                       <input type="file" accept=".csv,text/csv" onChange={(e) => setTbFile(e.target.files?.[0] || null)} />
-                      <button className="btn btn-primary" onClick={uploadTrialBalance} disabled={!tbFile}>
+                      <button type="button" className="btn btn-primary" onClick={uploadTrialBalance} disabled={!tbFile}>
                         Upload TB
                       </button>
                       <div className={`ready-pill ${tbReady ? "ready" : ""}`}>{tbReady ? "Ready ✅" : "Not uploaded"}</div>
@@ -1021,7 +1131,7 @@ function App() {
                           Replace
                         </label>
                       </div>
-                      <button className="btn btn-primary" onClick={uploadBank} disabled={!bankFile}>
+                      <button type="button" className="btn btn-primary" onClick={uploadBank} disabled={!bankFile}>
                         Upload Bank
                       </button>
                       <div className={`ready-pill ${bankReady ? "ready" : ""}`}>{bankReady ? "Ready ✅" : "Not uploaded"}</div>
@@ -1038,7 +1148,7 @@ function App() {
                           Replace
                         </label>
                       </div>
-                      <button className="btn btn-primary" onClick={uploadBooks} disabled={!booksFile}>
+                      <button type="button" className="btn btn-primary" onClick={uploadBooks} disabled={!booksFile}>
                         Upload Books
                       </button>
                       <div className={`ready-pill ${booksReady ? "ready" : ""}`}>{booksReady ? "Ready ✅" : "Not uploaded"}</div>
@@ -1048,10 +1158,10 @@ function App() {
                   {uploadMsg && <div className="info-box">{uploadMsg}</div>}
 
                   <div className="row gap wrap">
-                    <button className="btn btn-ghost" onClick={() => runEngine("normalization.run")} disabled={engineBusy}>
+                    <button type="button" className="btn btn-ghost" onClick={() => runEngine("normalization.run")} disabled={engineBusy}>
                       Run Normalization
                     </button>
-                    <button className="btn btn-primary" onClick={() => setActiveTab("engines")}>
+                    <button type="button" className="btn btn-primary" onClick={() => setActiveTab("engines")}>
                       Go to Engines
                     </button>
                   </div>
@@ -1067,10 +1177,10 @@ function App() {
                   </div>
 
                   <div className="row gap wrap">
-                    <button className="btn btn-ghost" onClick={refreshEngineList}>
+                    <button type="button" className="btn btn-ghost" onClick={refreshEngineList}>
                       Refresh engine list
                     </button>
-                    <button className="btn btn-primary" onClick={runAllEngines} disabled={engineBusy}>
+                    <button type="button" className="btn btn-primary" onClick={runAllEngines} disabled={engineBusy}>
                       {engineBusy ? "Running…" : "Run all (recommended)"}
                     </button>
                   </div>
@@ -1092,10 +1202,17 @@ function App() {
                             {en.includes("analytics") && "KPIs + trends"}
                           </div>
                           <div className="row gap wrap">
-                            <button className="btn btn-primary" onClick={() => runEngine(en)} disabled={engineBusy}>
+                            <button type="button" className="btn btn-primary" onClick={() => runEngine(en)} disabled={engineBusy}>
                               Run
                             </button>
-                            <button className="btn btn-ghost" onClick={() => { setReportEngine(en); setActiveTab("reports"); }}>
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              onClick={() => {
+                                setReportEngine(en);
+                                setActiveTab("reports");
+                              }}
+                            >
                               View report
                             </button>
                           </div>
@@ -1126,7 +1243,7 @@ function App() {
                       </select>
                     </div>
 
-                    <button className="btn btn-primary" onClick={fetchLatestReport} disabled={reportLoading}>
+                    <button type="button" className="btn btn-primary" onClick={fetchLatestReport} disabled={reportLoading}>
                       {reportLoading ? "Loading…" : "Fetch latest"}
                     </button>
                   </div>
@@ -1159,7 +1276,7 @@ function App() {
                   <div className="muted">Ye mapping Normalization engine ko help karti hai (ledger → category/type). Manual override allowed.</div>
 
                   <div className="row gap wrap">
-                    <button className="btn btn-ghost" onClick={loadMappings} disabled={mappingsLoading}>
+                    <button type="button" className="btn btn-ghost" onClick={loadMappings} disabled={mappingsLoading}>
                       {mappingsLoading ? "Loading…" : "Refresh mappings"}
                     </button>
                     <input className="search" value={mappingSearch} onChange={(e) => setMappingSearch(e.target.value)} placeholder="Search ledger…" />
@@ -1169,15 +1286,26 @@ function App() {
                     <div className="form-grid">
                       <div className="form-field">
                         <label>Ledger name</label>
-                        <input value={mappingEdit.ledger_name} onChange={(e) => setMappingEdit((p) => ({ ...p, ledger_name: e.target.value }))} placeholder="e.g., Travelling Exp" />
+                        <input
+                          value={mappingEdit.ledger_name}
+                          onChange={(e) => setMappingEdit((p) => ({ ...p, ledger_name: e.target.value }))}
+                          placeholder="e.g., Travelling Exp"
+                        />
                       </div>
                       <div className="form-field">
                         <label>Category</label>
-                        <input value={mappingEdit.category} onChange={(e) => setMappingEdit((p) => ({ ...p, category: e.target.value }))} placeholder="e.g., Travel & Conveyance" />
+                        <input
+                          value={mappingEdit.category}
+                          onChange={(e) => setMappingEdit((p) => ({ ...p, category: e.target.value }))}
+                          placeholder="e.g., Travel & Conveyance"
+                        />
                       </div>
                       <div className="form-field">
                         <label>Account type</label>
-                        <select value={mappingEdit.account_type} onChange={(e) => setMappingEdit((p) => ({ ...p, account_type: e.target.value }))}>
+                        <select
+                          value={mappingEdit.account_type}
+                          onChange={(e) => setMappingEdit((p) => ({ ...p, account_type: e.target.value }))}
+                        >
                           <option value="asset">asset</option>
                           <option value="liability">liability</option>
                           <option value="income">income</option>
@@ -1186,12 +1314,17 @@ function App() {
                       </div>
                       <div className="form-field">
                         <label>Confidence</label>
-                        <input type="number" step="0.01" value={mappingEdit.confidence} onChange={(e) => setMappingEdit((p) => ({ ...p, confidence: e.target.value }))} />
+                        <input
+                          type="number"
+                          step="0.01"
+                          value={mappingEdit.confidence}
+                          onChange={(e) => setMappingEdit((p) => ({ ...p, confidence: e.target.value }))}
+                        />
                       </div>
                     </div>
 
                     <div className="row gap wrap">
-                      <button className="btn btn-primary" onClick={saveMapping}>
+                      <button type="button" className="btn btn-primary" onClick={saveMapping}>
                         Save mapping
                       </button>
                       {mappingMsg && <div className="muted">{mappingMsg}</div>}
@@ -1210,11 +1343,15 @@ function App() {
                       .filter((m) => {
                         const q = (mappingSearch || "").toLowerCase();
                         if (!q) return true;
-                        return String(m.ledger_name || "").toLowerCase().includes(q) || String(m.category || "").toLowerCase().includes(q);
+                        return (
+                          String(m.ledger_name || "").toLowerCase().includes(q) ||
+                          String(m.category || "").toLowerCase().includes(q)
+                        );
                       })
                       .slice(0, 120)
                       .map((m, idx) => (
                         <button
+                          type="button"
                           key={`${m.ledger_name}-${idx}`}
                           className="table-row"
                           onClick={() =>
@@ -1248,7 +1385,7 @@ function App() {
                   {booksReady ? "Books✅" : "Books—"}
                 </strong>
               </div>
-              <button className="btn btn-ghost" onClick={closeWorkspace}>
+              <button type="button" className="btn btn-ghost" onClick={closeWorkspace}>
                 Close
               </button>
             </div>
