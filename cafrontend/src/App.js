@@ -720,7 +720,8 @@ function App() {
       {/* Server waking banner (Render free tier cold start) */}
       {serverWaking && !serverReady && (
         <div className="banner banner-wake">
-          <strong>⏳ Server waking up</strong> — First request may take a moment on free hosting.
+          {/* <strong>⏳ Server waking up</strong> — First request may take a moment on free hosting. */}
+          <strong>⏳ Server down</strong> — We are experiencing issues with our hosting provider. We are working to resolve this ASAP. Thank you for your patience.
         </div>
       )}
 
